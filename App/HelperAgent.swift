@@ -36,6 +36,9 @@ final class HelperAgent: ObservableObject {
     private var timer: Timer?
     private var unreachableSince: Date?
     private var restarted = false
+    /// How far the app has gone to bring an unreachable helper back: 0 nothing yet, 1 registered it again,
+    /// 2 started it directly.
+    private var recovery = 0
     var onChromeUsed: (() -> Void)?
 
     var bundledHelper: URL? { Bundle.main.url(forAuxiliaryExecutable: "softsubs-helper") }
@@ -79,6 +82,11 @@ final class HelperAgent: ObservableObject {
         } catch {
             DebugLog.log("couldn't unregister the helper: \(error.localizedDescription)")
         }
+        // A helper the app started itself (see recover) isn't launchd's, so unregistering doesn't stop it.
+        var quit = URLRequest(url: URL(string: "http://127.0.0.1:\(Self.port)/api/quit")!)
+        quit.httpMethod = "POST"
+        quit.timeoutInterval = 2
+        _ = try? await URLSession.shared.data(for: quit)
     }
 
     /// Whether the app itself (and so the helper) starts at login.
@@ -122,6 +130,7 @@ final class HelperAgent: ObservableObject {
             self.status = nil
             let since = unreachableSince ?? Date()
             unreachableSince = since
+            recover(downFor: Date().timeIntervalSince(since))
             if Date().timeIntervalSince(since) > 15 {
                 state = .failed("The helper isn't responding. Check the log, or restart your Mac.")
             } else if state != .needsApproval {
@@ -130,6 +139,7 @@ final class HelperAgent: ObservableObject {
             return
         }
         unreachableSince = nil
+        recovery = 0
         self.status = status
         state = .running
         if status.chromeUsed == true { onChromeUsed?() }
@@ -140,6 +150,37 @@ final class HelperAgent: ObservableObject {
             quit.httpMethod = "POST"
             _ = try? await URLSession.shared.data(for: quit)
             state = .starting
+        }
+    }
+
+    /// Brings back a helper that isn't answering. macOS can list the login item as enabled while launchd has
+    /// no job for it (after Quit Soft Subs unregisters it, for instance), and it can take minutes to notice.
+    /// So: register it again straight away, and if it still isn't up a few seconds later, start it directly.
+    /// If launchd's copy starts too, it finds the port taken and exits, and launchd keeps it as a backup.
+    private func recover(downFor seconds: TimeInterval) {
+        if recovery == 0 {
+            recovery = 1
+            do {
+                try service.register()
+                DebugLog.log("helper not answering: registered it again (status \(service.status.rawValue))")
+            } catch {
+                DebugLog.log("helper not answering: couldn't register it again: \(error.localizedDescription)")
+            }
+        } else if recovery == 1, seconds > 2.5, let helper = bundledHelper {
+            recovery = 2
+            let process = Process()
+            process.executableURL = helper
+            var environment = ProcessInfo.processInfo.environment
+            // The same as the login item's plist, so the helper finds Homebrew's ffmpeg.
+            environment["SOFTSUBS_QUIET"] = "1"
+            environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            process.environment = environment
+            do {
+                try process.run()
+                DebugLog.log("helper still not answering: started it directly (pid \(process.processIdentifier))")
+            } catch {
+                DebugLog.log("couldn't start the helper directly: \(error.localizedDescription)")
+            }
         }
     }
 

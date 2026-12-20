@@ -43,7 +43,8 @@ async function ensureHelper() {
       setTimeout(() => api.tabs.remove(launcher.id).catch(() => {}), 3000);
     } catch {}
   }
-  for (let attempt = 0; attempt < 20; attempt++) {
+  // The app brings back a missing helper within a few seconds (see HelperAgent.recover).
+  for (let attempt = 0; attempt < 30; attempt++) {
     await sleep(500);
     try {
       return await helper('/api/status');
