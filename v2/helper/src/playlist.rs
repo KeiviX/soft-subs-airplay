@@ -218,6 +218,36 @@ pub fn first_variant(master: &str, base: &Url) -> Option<Url> {
     absolute(uri.trim(), base)
 }
 
+/// Drops the variants `keep` turns down, with their #EXT-X-STREAM-INF lines, and every I-frame playlist.
+/// Used when a site encrypts its playlists and the page's player decrypted only some: a TV that switched to
+/// another variant would get one it can't read. If `keep` turns down all of them, keeps the first.
+pub fn keep_variants(master: &str, base: &Url, keep: impl Fn(&Url) -> bool) -> String {
+    let all = lines(master);
+    let mut variants = Vec::new(); // (tag line, uri line)
+    for (index, line) in all.iter().enumerate() {
+        if line.starts_with("#EXT-X-STREAM-INF") {
+            if let Some(offset) = all[index + 1..].iter().position(|l| !l.is_empty() && !l.starts_with('#')) {
+                variants.push((index, index + 1 + offset));
+            }
+        }
+    }
+    let kept: Vec<_> = variants.iter().filter(|(_, uri)| absolute(all[*uri].trim(), base).is_some_and(|u| keep(&u))).collect();
+    let kept = if kept.is_empty() { variants.iter().take(1).collect() } else { kept };
+    let mut dropped = std::collections::HashSet::new();
+    for variant in &variants {
+        if !kept.contains(&variant) {
+            dropped.insert(variant.0);
+            dropped.insert(variant.1);
+        }
+    }
+    all.iter()
+        .enumerate()
+        .filter(|(index, line)| !dropped.contains(index) && !line.starts_with("#EXT-X-I-FRAME-STREAM-INF"))
+        .map(|(_, line)| *line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn first_segment(media: &str, base: &Url) -> Option<Url> {
     let uri = lines(media).into_iter().find(|line| !line.is_empty() && !line.starts_with('#'))?;
     absolute(uri.trim(), base)
@@ -329,6 +359,17 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].0.as_str(), "https://cdn.example/show/a.jpg");
         assert_eq!(total_duration(media), 9.5);
+    }
+
+    #[test]
+    fn keeps_only_decrypted_variants() {
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\n#EXT-X-I-FRAME-STREAM-INF:URI=\"if.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhigh/index.m3u8\n";
+        let high = base().join("high/index.m3u8").unwrap();
+        let out = keep_variants(master, &base(), |u| *u == high);
+        assert_eq!(out, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2\nhigh/index.m3u8\n");
+        // None decrypted under a known URL: keep the first, which the helper then serves from what was captured.
+        let out = keep_variants(master, &base(), |_| false);
+        assert_eq!(out, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\n");
     }
 
     #[test]

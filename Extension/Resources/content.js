@@ -2,9 +2,16 @@
 // and text tracks, and reports it to the popup when asked.
 (() => {
   const api = globalThis.browser ?? globalThis.chrome;
+  // The popup injects this again into pages that were open before the extension updated: their first copy
+  // can't reach the new extension, though Safari may still report it as connected. So always run; a second
+  // copy in a frame only answers the popup twice, which it merges.
   const frameKey = Math.random().toString(36).slice(2);
   const streams = new Map();
   const networkSubtitles = new Map();
+  // Sites that encrypt their playlists: the encrypted responses (in the order they arrived) and the playlists
+  // the page's player decrypted (in the order it decrypted them). Paired by position when scanned.
+  const encrypted = [];
+  const decrypted = [];
   const MAX_NETWORK_SUBTITLES = 30;
   const STREAM = /\.(m3u8|mpd|mp4|m4v|mov)(\?|#|$)/i;
 
@@ -14,21 +21,32 @@
     if (/^https?:/.test(url) && !streams.has(url)) streams.set(url, { url, type, order: streams.size });
   };
 
+  // What arrived from page-hook.js, for the helper's log.
+  const heard = { hello: [], messages: 0 };
+
   window.addEventListener('message', (event) => {
     const data = event.data;
-    if (event.source !== window || !data || data.source !== 'softsubs-hook') return;
+    if (!data || data.source !== 'softsubs-hook') return;
+    // From this frame only. Safari doesn't always give messages from the page's world this window as
+    // their source, so its origin counts too.
+    if (event.source !== window && event.origin !== location.origin) return;
+    heard.messages++;
+    if (data.kind === 'hello' && heard.hello.length < 4) heard.hello.push(data.via);
     if (data.kind === 'stream') addStream(data.url, data.type);
     if (data.kind === 'subtitles' && networkSubtitles.size < MAX_NETWORK_SUBTITLES) networkSubtitles.set(data.url, data.text);
+    if (data.kind === 'encrypted' && encrypted.length < 40) encrypted.push({ url: data.url, order: data.order });
+    if (data.kind === 'decrypted' && decrypted.length < 20) decrypted.push(data.text);
   });
 
-  // If Safari didn't run page-hook.js in the page world from the manifest, inject it as a script tag.
-  setTimeout(() => {
-    if (document.documentElement?.hasAttribute('data-softsubs-hooked')) return;
+  // Also add page-hook.js to the page as a script tag, straight away: Safari may run the manifest's copy in a
+  // world of its own, where it sees none of the page's requests. A copy that finds one already running in
+  // the page's world does nothing.
+  {
     const script = document.createElement('script');
     script.src = api.runtime.getURL('page-hook.js');
-    script.onload = () => script.remove();
+    script.onload = script.onerror = () => script.remove();
     (document.head || document.documentElement)?.append(script);
-  }, 0);
+  }
 
   const cuesOf = (track) => {
     try {
@@ -114,6 +132,11 @@
     }
 
     const best = bestVideo();
+    // Embedded players, largest first, so the popup can name one it couldn't see into.
+    const iframes = [...document.querySelectorAll('iframe')]
+      .map((iframe) => ({ src: iframe.src, area: iframe.clientWidth * iframe.clientHeight }))
+      .filter((iframe) => /^https?:/.test(iframe.src) && iframe.area > 0)
+      .sort((a, b) => b.area - a.area);
     return {
       frameKey,
       pageUrl: location.href,
@@ -121,6 +144,20 @@
       video: best ? describe(best) : null,
       streams: [...streams.values()],
       subtitles,
+      iframes,
+      // For the helper's log: whether the page script runs in this frame and what it caught.
+      capture: {
+        hooked: document.documentElement?.getAttribute('data-softsubs-hooked') ?? false,
+        hello: heard.hello,
+        messages: heard.messages,
+        streams: streams.size,
+        encrypted: encrypted.length,
+        decrypted: decrypted.length,
+      },
+      playlists: (() => {
+        const sorted = [...encrypted].sort((a, b) => a.order - b.order);
+        return decrypted.map((text, index) => ({ url: sorted[index]?.url ?? null, text }));
+      })(),
     };
   }
 

@@ -54,6 +54,9 @@ struct Session {
     /// The source master playlist as first fetched; signed stream URLs often expire within minutes.
     master_cache: Option<(Bytes, Url)>,
     audio_fix: AudioFix,
+    /// Playlists the page's player decrypted (for sites that encrypt them), with the URL each came from
+    /// when the extension could tell. Served in place of the encrypted originals.
+    captured: Arc<Vec<(Option<Url>, String)>>,
 }
 
 impl Session {
@@ -69,6 +72,30 @@ impl Session {
                 &format!("{}/subs.m3u8?v={}", self.prefix(), self.version),
             )
         })
+    }
+
+    /// The decrypted master playlist for `url`, or the only decrypted master there is.
+    fn captured_master(&self, url: &Url) -> Option<&str> {
+        let masters: Vec<_> = self.captured.iter().filter(|(_, text)| playlist::is_master(text)).collect();
+        masters
+            .iter()
+            .find(|(from, _)| from.as_ref() == Some(url))
+            .or_else(|| (masters.len() == 1).then(|| &masters[0]))
+            .map(|(_, text)| text.as_str())
+    }
+
+    /// The decrypted media playlist for `url`, or the only decrypted one there is.
+    fn captured_media(&self, url: &Url) -> Option<&str> {
+        let media: Vec<_> = self.captured.iter().filter(|(_, text)| !playlist::is_master(text)).collect();
+        media
+            .iter()
+            .find(|(from, _)| from.as_ref() == Some(url))
+            .or_else(|| (media.len() == 1).then(|| &media[0]))
+            .map(|(_, text)| text.as_str())
+    }
+
+    fn has_captured(&self, url: &Url) -> bool {
+        self.captured.iter().any(|(from, _)| from.as_ref() == Some(url))
     }
 
     fn proxy_path(&self, url: &Url) -> String {
@@ -340,6 +367,9 @@ impl App {
             request.subtitles.as_ref().map_or(0, |s| s.cues.len()),
             request.headers.as_ref().map(|h| { let mut keys: Vec<_> = h.keys().cloned().collect(); keys.sort(); keys }).unwrap_or_default()
         ));
+        if let Some(frames) = &request.frames {
+            log::log(format!("page frames {frames} decrypted playlists={}", request.playlists.as_ref().map_or(0, Vec::len)));
+        }
         let device = match request.device.as_deref() {
             Some(id) if id.starts_with("dlna:") => match self.devices.lock().unwrap().renderers.get(id).cloned() {
                 Some(renderer) => Some(renderer),
@@ -398,6 +428,14 @@ impl App {
             version: 0,
             master_cache: None,
             audio_fix: AudioFix::None,
+            captured: Arc::new(
+                request
+                    .playlists
+                    .iter()
+                    .flatten()
+                    .map(|p| (p.url.as_deref().and_then(|u| Url::parse(u).ok()), p.text.clone()))
+                    .collect(),
+            ),
         };
 
         if !probe::is_hls(&url, &headers).await {
@@ -412,6 +450,34 @@ impl App {
             })
             .await?;
             session.source = Source::Local(folder);
+        }
+
+        // Read the master playlist now, so an encrypted one fails the cast with the reason instead of the
+        // player tab only seeing an unplayable stream. Kept for the TV's first request.
+        // An encrypted one can still play if the page's player decrypted it and the extension caught that.
+        if let Source::Hls(url) = session.source.clone() {
+            if let Ok((data, final_url)) = upstream::load(&url, &headers).await {
+                let master = match playlist::unreadable_reason(&data, final_url.host_str()) {
+                    None => data,
+                    Some(reason) => {
+                        let decrypted = session.captured_master(&url).map(|master| {
+                            // Only the variants the page decrypted can be served.
+                            Bytes::from(playlist::keep_variants(master, &final_url, |variant| session.has_captured(variant)))
+                        });
+                        match decrypted.or_else(|| session.captured_media(&url).map(|media| Bytes::from(media.to_string()))) {
+                            Some(text) => {
+                                log::log(format!("{} encrypts its playlists: using the {} the page's player decrypted", final_url.host_str().unwrap_or("the site"), session.captured.len()));
+                                text
+                            }
+                            None => {
+                                log::problem(&reason);
+                                return Err(format!("{reason}. Let the video play on the page for a few seconds first, then send it again, or pick another server"));
+                            }
+                        }
+                    }
+                };
+                session.master_cache = Some((master, final_url));
+            }
         }
 
         self.set_phase(id, Phase::Preparing("Lining up the subtitles…".into()));
@@ -818,6 +884,17 @@ impl App {
         Resp::text(output, playlist::MIME)
     }
 
+    /// A media (or variant) playlist rewritten to come through this server, its segments queued for download.
+    fn playlist_response(&self, session: &Session, text: &str, base: &Url, start: Option<f64>) -> Resp {
+        self.cache(session).register(playlist::segments(text, base));
+        let rewritten = playlist::rewrite(text, base, |u| session.proxy_path(u));
+        let output = match start {
+            Some(start) => playlist::starting_at(&rewritten, start, playlist::is_master(&rewritten)),
+            None => rewritten,
+        };
+        Resp::text(output, playlist::MIME)
+    }
+
     async fn proxy(&self, session: &Session, raw: Option<&String>, range: Option<String>, start: Option<f64>) -> Resp {
         let Some(url) = raw.and_then(|raw| Url::parse(raw).ok()).filter(|url| matches!(url.scheme(), "http" | "https")) else {
             return Resp::error(400, "Bad URL");
@@ -832,6 +909,11 @@ impl App {
     }
 
     async fn fetch(&self, session: &Session, url: Url, range: Option<String>, start: Option<f64>) -> Resp {
+        if session.has_captured(&url) {
+            if let Some(text) = session.captured_media(&url) {
+                return self.playlist_response(session, text, &url, start);
+            }
+        }
         let mut headers = session.headers.clone();
         if let Some(range) = &range {
             headers.insert("Range".into(), range.clone());
@@ -855,17 +937,14 @@ impl App {
         }
         if playlist::looks_like_playlist(&fetched.body, &content_type, &fetched.url) {
             if let Some(reason) = playlist::unreadable_reason(&fetched.body, Some(&host)) {
+                if let Some(text) = session.captured_media(&url) {
+                    return self.playlist_response(session, text, &fetched.url, start);
+                }
                 log::problem(&reason);
                 return Resp::error(502, reason);
             }
             let text = String::from_utf8_lossy(&fetched.body);
-            self.cache(session).register(playlist::segments(&text, &fetched.url));
-            let rewritten = playlist::rewrite(&text, &fetched.url, |u| session.proxy_path(u));
-            let output = match start {
-                Some(start) => playlist::starting_at(&rewritten, start, playlist::is_master(&rewritten)),
-                None => rewritten,
-            };
-            return Resp::text(output, playlist::MIME);
+            return self.playlist_response(session, &text, &fetched.url, start);
         }
         if !content_type.to_ascii_lowercase().contains("mp2t") {
             if let Some(offset) = sniff::ts_offset(&fetched.body) {
@@ -944,6 +1023,16 @@ struct CastRequest {
     subtitles_off: Option<bool>,
     /// The TV picked in the extension: "airplay", or a DLNA renderer's id.
     device: Option<String>,
+    /// Playlists the page's player decrypted, for sites that send them encrypted.
+    playlists: Option<Vec<CapturedPlaylist>>,
+    /// What the extension saw in each frame of the page, logged to diagnose casts that fail.
+    frames: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Deserialize)]
+struct CapturedPlaylist {
+    url: Option<String>,
+    text: String,
 }
 
 #[derive(Clone, Deserialize)]

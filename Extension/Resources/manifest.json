@@ -23,6 +23,7 @@
   "permissions": [
     "tabs",
     "cookies",
+    "scripting",
     "nativeMessaging"
   ],
   "host_permissions": [

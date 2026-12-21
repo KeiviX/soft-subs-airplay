@@ -5,6 +5,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let tab;
 let frame;
+let allFrames = [];
 let choices = [];
 let devices = null; // Windows helper only: TVs it can send to. The Mac app uses macOS AirPlay instead.
 const isSafari = typeof api.runtime.sendNativeMessage === 'function' && !!globalThis.browser;
@@ -68,6 +69,102 @@ async function scanFrames() {
   await sleep(500);
   api.runtime.onMessage.removeListener(listener);
   return [...results.values()];
+}
+
+// Pages that were open before the extension updated have lost its scripts (Safari and Chrome don't put them
+// back until the page reloads). Inject them again; frames whose copy still works keep it (see content.js).
+let injectError = null;
+
+async function injectScripts() {
+  if (!api.scripting?.executeScript) {
+    injectError = 'this browser can\'t add scripts to an open page';
+    return false;
+  }
+  try {
+    await api.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['subtitles.js', 'content.js'] });
+    return true;
+  } catch (error) {
+    injectError = error?.message || String(error);
+    return false;
+  }
+}
+
+async function findFrames() {
+  const frames = await scanFrames();
+  if (frames.some((f) => f.video) || !(await injectScripts())) return frames;
+  const byKey = new Map(frames.map((f) => [f.frameKey, f]));
+  for (const f of await scanFrames()) byKey.set(f.frameKey, f);
+  return [...byKey.values()];
+}
+
+const hostOf = (url) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+};
+
+const originPattern = (url) => {
+  try {
+    return `${new URL(url).origin}/*`;
+  } catch {
+    return null;
+  }
+};
+
+// Whether Safari or Chrome lets the extension into a site: true, false, or null when it can't say.
+async function hasAccess(url) {
+  const origin = originPattern(url);
+  if (!origin || !api.permissions?.contains) return null;
+  try {
+    return await api.permissions.contains({ origins: [origin] });
+  } catch {
+    return null;
+  }
+}
+
+// Explains why no video was found. Usually the extension isn't allowed on the page, or into the site of the
+// player embedded in it (website access set to Ask, or reset by an update). Offers to allow it when the
+// browser can ask the person.
+async function explainEmpty(frames) {
+  const top = frames.find((f) => f.isTop);
+  const seen = new Set(frames.map((f) => hostOf(f.pageUrl)));
+  const target = top ? top.iframes?.find((iframe) => !seen.has(hostOf(iframe.src)))?.src : tab.url;
+  const allowed = target ? await hasAccess(target) : null;
+  if (!target || allowed === true) {
+    $('empty').textContent = top
+      ? 'No video found on this page. Start playing it, then open this again.'
+      : "Soft Subs can't reach this page, usually because it was open before Soft Subs updated. Reload it, start the video, then try again."
+        + (injectError ? ` (${injectError})` : '');
+    return;
+  }
+  const where = isSafari
+    ? 'Safari → Settings → Extensions → Soft Subs AirPlay → Allow on every website'
+    : 'the extensions menu → Soft Subs → On all sites';
+  const site = hostOf(target);
+  $('empty').textContent = top
+    ? `The video is in a player from ${site}, which Soft Subs isn't allowed into. Allow it below, or choose ${where}.`
+    : `Soft Subs isn't allowed on ${site}. Allow it below, or choose ${where}.`;
+  if (!api.permissions?.request) return;
+  const button = $('allow');
+  button.hidden = false;
+  button.textContent = `Allow on ${site}`;
+  button.onclick = async () => {
+    // Content scripts only start with a page, so reload it once access is granted.
+    const origins = [...new Set([originPattern(tab.url), originPattern(target)].filter(Boolean))];
+    let granted = false;
+    try {
+      granted = await api.permissions.request({ origins });
+    } catch {}
+    if (!granted) {
+      $('empty').textContent = `Soft Subs still isn't allowed on ${site}. Choose ${where}, then reload the page.`;
+      return;
+    }
+    button.hidden = true;
+    await api.tabs.reload(tab.id);
+    $('empty').textContent = 'Allowed. The page is reloading: start the video, then open Soft Subs again.';
+  };
 }
 
 function pickFrame(frames) {
@@ -299,6 +396,9 @@ async function send() {
       subtitlesOff: !!choice.none,
       preferredLanguage: choice.language || null,
       device: device?.id,
+      // Sites that encrypt their playlists: what the page's player decrypted, for the helper to serve instead.
+      playlists: allFrames.flatMap((f) => f.playlists ?? []),
+      frames: allFrames.map((f) => ({ host: hostOf(f.pageUrl), video: !!f.video, ...f.capture })),
     });
     Promise.resolve(api.tabs.sendMessage(tab.id, { type: 'softsubs:pause', frameKey: frame.frameKey })).catch(() => {});
     // v2 helpers have no window: the browser plays their player page and hands it to the TV over AirPlay.
@@ -331,7 +431,7 @@ async function main() {
   [tab] = await api.tabs.query({ active: true, currentWindow: true });
   $('send').onclick = send;
 
-  const [status, frames] = await Promise.all([ensureHelper(), scanFrames()]);
+  const [status, frames] = await Promise.all([ensureHelper(), findFrames()]);
   // Chrome on Windows: the installer updates the extension's files on disk; reload once to pick them up.
   const mine = api.runtime.getManifest().version;
   if (!isSafari && status?.version && status.version !== mine && localStorage.getItem('softsubs:reloaded') !== status.version) {
@@ -350,8 +450,10 @@ async function main() {
     $('status').textContent = 'Open the Soft Subs app (Start menu on Windows, Applications on Mac), then try again.';
   }
 
+  allFrames = frames;
   frame = pickFrame(frames);
   if (!frame) {
+    await explainEmpty(frames);
     $('empty').hidden = false;
   } else {
     render();

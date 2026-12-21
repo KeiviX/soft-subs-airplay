@@ -26,4 +26,10 @@ echo "Built build/Soft Subs.app"
 
 if [[ "${1:-}" == "--run" ]]; then
     open "build/Soft Subs.app"
+else
+    # Building registers this copy with macOS, and Safari then lists its extension a second time next to the
+    # installed app's. Unregister it; install.sh (or --run) is how a build gets used.
+    pluginkit -r "build/Soft Subs.app/Contents/PlugIns/Soft Subs Extension.appex" 2>/dev/null || true
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+        -u "build/Soft Subs.app" 2>/dev/null || true
 fi
